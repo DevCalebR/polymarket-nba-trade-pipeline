@@ -1,0 +1,13 @@
+outputs/
+output/
+*.csv
+*.csv.gz
+*.zip
+*.parquet
+.env
+*.env
+__pycache__/
+.venv/
+.ipynb_checkpoints/
+.DS_Store
+*.pyc

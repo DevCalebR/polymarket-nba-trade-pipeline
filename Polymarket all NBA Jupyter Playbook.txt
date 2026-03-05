@@ -1,0 +1,1146 @@
+To get "all NBA games," we do two steps:
+1) Use Gamma API to discover all NBA game markets (condition IDs).
+2) Loop those condition IDs and call the Data API trades endpoint with robust pagination, then write raw trades (primary) plus optional price-changes.
+
+Jupyter Notebook: All NBA games (full loop)
+
+Cell 0 - install packages (if needed)
+
+import sys
+!{sys.executable} -m pip install -U requests pandas pyarrow
+
+Cell 1 - config + helpers (Gamma discovery + Data API trades)
+
+import json
+import re
+import time
+from pathlib import Path
+
+import pandas as pd
+import requests
+
+try:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+except ImportError as e:
+    raise RuntimeError("pyarrow is required for parquet outputs. Run Cell 0 first.") from e
+
+GAMMA = "https://gamma-api.polymarket.com"
+DATA = "https://data-api.polymarket.com"
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+# ---------- CONFIG ----------
+NOW_UTC = pd.Timestamp.now(tz="UTC")
+DEFAULT_START_DATE = (NOW_UTC - pd.DateOffset(months=9)).date().isoformat()
+DEFAULT_END_DATE = NOW_UTC.date().isoformat()
+
+START_DATE = DEFAULT_START_DATE
+END_DATE = DEFAULT_END_DATE
+OUTPUT_DIR = "output_nba_all_games"
+INCLUDE_PRICE_CHANGES = True
+
+# Optional test caps. Use None for full pull.
+MAX_EVENTS = None
+MAX_CONDITIONS = None
+
+ONLY_ORDERBOOK = True
+EVENTS_PAGE_LIMIT = 100
+EVENTS_MAX_PAGES = 250
+TRADES_PAGE_LIMIT = 500
+TRADES_MAX_PAGES = 5000
+REQUEST_SLEEP_S = 0.08
+REQUEST_RETRIES = 3
+
+REFERENCE_RAW_SCHEMA_CANDIDATES = [
+    Path("samples/df-1.csv"),
+    Path("samples/df - 1.csv"),
+]
+REFERENCE_PRICE_CHANGES_CANDIDATES = [
+    Path("samples/price_changes-3.csv"),
+    Path("samples/price_changes - 3.csv"),
+]
+
+DEFAULT_RAW_SAMPLE_COLUMNS = [
+    "proxyWallet",
+    "side",
+    "asset",
+    "conditionId",
+    "size",
+    "price",
+    "timestamp",
+    "title",
+    "slug",
+    "icon",
+    "eventSlug",
+    "outcome",
+    "outcomeIndex",
+    "name",
+    "pseudonym",
+    "bio",
+    "profileImage",
+    "profileImageOptimized",
+    "transactionHash",
+]
+
+EXTRA_RAW_COLUMNS = [
+    "condition_id",
+    "event_title",
+    "team_a",
+    "team_b",
+    "event_start_time",
+    "market_question",
+    "trade_id",
+    "maker",
+    "taker",
+    "id",
+    "tradeId",
+    "orderId",
+    "makerAddress",
+    "takerAddress",
+    "txHash",
+    "created_at",
+    "timestamp_iso",
+]
+
+RAW_OUTPUT_COLUMNS = DEFAULT_RAW_SAMPLE_COLUMNS + [
+    c for c in EXTRA_RAW_COLUMNS if c not in DEFAULT_RAW_SAMPLE_COLUMNS
+]
+
+FLOAT_LIKE_COLUMNS = {"price", "size", "profileImageOptimized"}
+INT_LIKE_COLUMNS = {"timestamp", "outcomeIndex"}
+
+
+def _snippet(value, max_chars=280):
+    text = str(value or "").replace("\n", " ").strip()
+    return text[:max_chars]
+
+
+def _first_non_empty(source, *keys):
+    if not isinstance(source, dict):
+        return None
+    for key in keys:
+        if key in source and source[key] not in (None, ""):
+            return source[key]
+    return None
+
+
+def _extract_list(payload, preferred_key=None):
+    if isinstance(payload, list):
+        return [x for x in payload if isinstance(x, dict)]
+    if isinstance(payload, dict):
+        keys = []
+        if preferred_key:
+            keys.append(preferred_key)
+        keys.extend(["data", "results", "items", "events", "markets", "tags"])
+        for key in keys:
+            value = payload.get(key)
+            if isinstance(value, list):
+                return [x for x in value if isinstance(x, dict)]
+    return []
+
+
+def get_json_response(url, params=None, timeout=30, sleep_s=0.08, retries=3):
+    """GET JSON with retries/backoff for transient errors. Returns (payload, response)."""
+    last_err = None
+    for i in range(retries):
+        try:
+            resp = requests.get(url, params=params, timeout=timeout)
+            if resp.status_code == 200:
+                try:
+                    payload = resp.json()
+                except ValueError as e:
+                    raise RuntimeError(
+                        f"Invalid JSON from {resp.url}. HTTP {resp.status_code}. body={_snippet(resp.text)}"
+                    ) from e
+                if sleep_s:
+                    time.sleep(sleep_s)
+                return payload, resp
+
+            if resp.status_code in RETRYABLE_STATUS:
+                last_err = f"HTTP {resp.status_code}: {_snippet(resp.text)}"
+                time.sleep(sleep_s * (2 ** i))
+                continue
+
+            raise RuntimeError(
+                f"HTTP {resp.status_code} from {resp.url}. body={_snippet(resp.text)}"
+            )
+        except requests.RequestException as e:
+            last_err = str(e)
+            time.sleep(sleep_s * (2 ** i))
+
+    raise RuntimeError(f"Failed GET {url} after retries. Last error: {last_err}")
+
+
+def get_json(url, params=None, timeout=30, sleep_s=0.08, retries=3):
+    payload, _ = get_json_response(
+        url=url,
+        params=params,
+        timeout=timeout,
+        sleep_s=sleep_s,
+        retries=retries,
+    )
+    return payload
+
+
+def _parse_any_datetime(value):
+    if value is None or value == "":
+        return pd.NaT
+
+    if isinstance(value, (int, float)):
+        for unit in ("s", "ms"):
+            try:
+                ts = pd.to_datetime(value, unit=unit, utc=True, errors="coerce")
+                if pd.notna(ts):
+                    return ts
+            except Exception:
+                pass
+
+    ts = pd.to_datetime(value, utc=True, errors="coerce")
+    return ts
+
+
+def resolve_date_window(start_date, end_date):
+    start_ts = _parse_any_datetime(start_date)
+    end_ts = _parse_any_datetime(end_date)
+
+    if pd.isna(start_ts):
+        print(f"WARNING: START_DATE='{start_date}' invalid; defaulting to {DEFAULT_START_DATE}")
+        start_ts = _parse_any_datetime(DEFAULT_START_DATE)
+
+    if pd.isna(end_ts):
+        print(f"WARNING: END_DATE='{end_date}' invalid; defaulting to {DEFAULT_END_DATE}")
+        end_ts = _parse_any_datetime(DEFAULT_END_DATE)
+
+    start_ts = start_ts.floor("D")
+    end_ts = end_ts.floor("D")
+
+    if start_ts > end_ts:
+        print(f"WARNING: START_DATE > END_DATE ({start_ts} > {end_ts}); swapping values")
+        start_ts, end_ts = end_ts, start_ts
+
+    end_exclusive = end_ts + pd.Timedelta(days=1)
+    print(
+        "Resolved date window (UTC):",
+        {
+            "start_inclusive": start_ts.isoformat(),
+            "end_inclusive": end_ts.isoformat(),
+            "end_exclusive": end_exclusive.isoformat(),
+        },
+    )
+    return start_ts, end_ts, end_exclusive
+
+
+def parse_tag_ids(tags_value):
+    """Parse /sports tags safely; expected format is comma-separated IDs in a string."""
+    parsed = []
+
+    if isinstance(tags_value, str):
+        for piece in tags_value.split(","):
+            token = piece.strip()
+            if not token:
+                continue
+            try:
+                parsed.append(int(token))
+            except ValueError:
+                continue
+    elif isinstance(tags_value, list):
+        # Defensive fallback if API shape changes.
+        for item in tags_value:
+            if isinstance(item, int):
+                parsed.append(item)
+                continue
+            if isinstance(item, str):
+                token = item.strip()
+                if not token:
+                    continue
+                try:
+                    parsed.append(int(token))
+                except ValueError:
+                    continue
+                continue
+            if isinstance(item, dict):
+                try:
+                    parsed.append(int(item.get("id")))
+                except (TypeError, ValueError):
+                    continue
+
+    return list(dict.fromkeys(parsed))
+
+
+def _get_events_page(tag_id, limit, offset, sleep_s=0.08):
+    """Request one /events page; prefer archived=false, fallback if unsupported."""
+    base = {
+        "tag_id": int(tag_id),
+        "active": "true",
+        "closed": "false",
+        "limit": int(limit),
+        "offset": int(offset),
+    }
+
+    params_with_archived = dict(base)
+    params_with_archived["archived"] = "false"
+
+    try:
+        payload, resp = get_json_response(
+            f"{GAMMA}/events",
+            params=params_with_archived,
+            sleep_s=sleep_s,
+            retries=REQUEST_RETRIES,
+        )
+        return payload, resp, params_with_archived
+    except RuntimeError as e:
+        msg = str(e)
+        if "HTTP 400" not in msg:
+            raise
+
+    payload, resp = get_json_response(
+        f"{GAMMA}/events",
+        params=base,
+        sleep_s=sleep_s,
+        retries=REQUEST_RETRIES,
+    )
+    return payload, resp, base
+
+
+def probe_tag_for_events(tag_id, sleep_s=0.08):
+    payload, resp, params_used = _get_events_page(tag_id=tag_id, limit=1, offset=0, sleep_s=sleep_s)
+    events = _extract_list(payload, preferred_key="events")
+    return len(events), resp.url, params_used
+
+
+def _fallback_nba_tag_candidates_from_tags(sleep_s=0.08):
+    tags_payload, tags_resp = get_json_response(f"{GAMMA}/tags", sleep_s=sleep_s, retries=REQUEST_RETRIES)
+    tags = _extract_list(tags_payload, preferred_key="tags")
+
+    candidates = []
+    for tag in tags:
+        label = str(tag.get("label") or "").lower()
+        slug = str(tag.get("slug") or "").lower()
+        if "nba" not in label and "nba" not in slug:
+            continue
+        try:
+            candidates.append(int(tag.get("id")))
+        except (TypeError, ValueError):
+            continue
+
+    candidates = list(dict.fromkeys(candidates))
+    print("fallback /tags source status:", tags_resp.status_code)
+    print("fallback candidate tag_ids (/tags search):", candidates)
+    return candidates
+
+
+def _select_working_tag_id(candidate_tag_ids, source_label, sleep_s=0.08):
+    for tag_id in candidate_tag_ids:
+        events_count, probe_url, params_used = probe_tag_for_events(tag_id=tag_id, sleep_s=sleep_s)
+        print(
+            f"probe source={source_label} tag_id={tag_id} -> events_count={events_count} "
+            f"params={params_used}"
+        )
+        if events_count > 0:
+            print(f"selected tag_id={tag_id} because events_count > 0 (probe URL: {probe_url})")
+            return int(tag_id)
+    return None
+
+
+def find_nba_tag_id(sleep_s=0.08):
+    """Discover NBA tag_id from /sports first, then fallback to /tags probe if needed."""
+    sports_payload, sports_resp = get_json_response(f"{GAMMA}/sports", sleep_s=sleep_s, retries=REQUEST_RETRIES)
+
+    if not isinstance(sports_payload, list):
+        raise RuntimeError(
+            f"/sports HTTP {sports_resp.status_code} returned non-list payload. "
+            f"snippet={_snippet(sports_payload)}"
+        )
+
+    nba_entry = None
+    for entry in sports_payload:
+        if not isinstance(entry, dict):
+            continue
+        sport_field = str(entry.get("sport") or "")
+        if "nba" in sport_field.lower():
+            nba_entry = entry
+            break
+
+    if nba_entry is None:
+        raise RuntimeError(
+            f"/sports HTTP {sports_resp.status_code} returned no NBA entry where sport contains 'nba'. "
+            f"snippet={_snippet(json.dumps(sports_payload))}"
+        )
+
+    tags_raw = nba_entry.get("tags")
+    print(
+        "sport entry found:",
+        {
+            "sport": nba_entry.get("sport"),
+            "series": nba_entry.get("series"),
+            "tags_raw": tags_raw,
+        },
+    )
+
+    candidate_tag_ids = parse_tag_ids(tags_raw)
+    print("candidate tag_ids (/sports tags):", candidate_tag_ids)
+
+    selected = _select_working_tag_id(
+        candidate_tag_ids=candidate_tag_ids,
+        source_label="/sports.tags",
+        sleep_s=sleep_s,
+    )
+    if selected is not None:
+        return selected
+
+    print("No /sports tag candidate returned events. Falling back to /tags search for 'nba'.")
+    fallback_candidates = _fallback_nba_tag_candidates_from_tags(sleep_s=sleep_s)
+    selected = _select_working_tag_id(
+        candidate_tag_ids=fallback_candidates,
+        source_label="/tags search",
+        sleep_s=sleep_s,
+    )
+    if selected is not None:
+        return selected
+
+    raise RuntimeError(
+        "Could not find a working NBA tag_id. "
+        f"/sports candidates={candidate_tag_ids}, /tags candidates={fallback_candidates}."
+    )
+
+
+def _event_start_ts(event_payload):
+    for key in (
+        "startDate",
+        "startTime",
+        "start_date",
+        "start_time",
+        "gameStartTime",
+        "game_start_time",
+        "start",
+    ):
+        value = event_payload.get(key)
+        ts = _parse_any_datetime(value)
+        if pd.notna(ts):
+            return ts
+    return pd.NaT
+
+
+def fetch_all_nba_events(tag_id, limit=100, max_pages=250, sleep_s=0.08):
+    """
+    Pull NBA events via Gamma /events with pagination.
+    Required filters: active=true, closed=false, archived=false (when supported).
+    """
+    events = []
+    offset = 0
+    first_page_url = None
+
+    for page in range(max_pages):
+        payload, resp, params_used = _get_events_page(
+            tag_id=tag_id,
+            limit=limit,
+            offset=offset,
+            sleep_s=sleep_s,
+        )
+        batch = _extract_list(payload, preferred_key="events")
+
+        if page == 0:
+            first_page_url = resp.url
+            print("events first-page URL:", first_page_url)
+            print("events first-page params:", params_used)
+
+        if not batch:
+            break
+
+        events.extend(batch)
+        print(f"events page {page + 1}: {len(batch)} (total {len(events)})")
+        offset += limit
+
+    return events
+
+
+def _clean_team_name(value):
+    if value is None:
+        return None
+    s = re.sub(r"\s+", " ", str(value)).strip(" -:\t\n\r")
+    if not s:
+        return None
+    return s
+
+
+def _prepare_matchup_text(text):
+    s = _clean_team_name(text)
+    if not s:
+        return ""
+    # Remove trailing descriptors like ": O/U 223.5"
+    if ":" in s:
+        s = s.split(":", 1)[0].strip()
+    return s
+
+
+def parse_matchup(event_title, market_question=None):
+    """Parse team names from title/question. Returns (team_a, team_b, source_text)."""
+    candidates = [event_title, market_question]
+    patterns = [
+        re.compile(r"^(?P<a>.+?)\s+vs\.?\s+(?P<b>.+)$", flags=re.IGNORECASE),
+        re.compile(r"^(?P<a>.+?)\s+v\.?\s+(?P<b>.+)$", flags=re.IGNORECASE),
+        re.compile(r"^(?P<a>.+?)\s+@\s+(?P<b>.+)$", flags=re.IGNORECASE),
+        re.compile(r"^(?P<a>.+?)\s+at\s+(?P<b>.+)$", flags=re.IGNORECASE),
+        re.compile(r"^(?P<a>.+?)\s*[\-\u2013\u2014]\s*(?P<b>.+)$", flags=re.IGNORECASE),
+    ]
+
+    for source in candidates:
+        candidate = _prepare_matchup_text(source)
+        if not candidate:
+            continue
+        for pat in patterns:
+            m = pat.match(candidate)
+            if not m:
+                continue
+            a = _clean_team_name(m.group("a"))
+            b = _clean_team_name(m.group("b"))
+            if a and b and a.lower() != b.lower():
+                return a, b, candidate
+
+    return None, None, None
+
+
+def filter_events_by_date_window(events, start_ts, end_exclusive, max_events=None):
+    filtered = []
+    dropped = 0
+    missing_start = 0
+
+    for ev in events:
+        ts = _event_start_ts(ev)
+        if pd.isna(ts):
+            missing_start += 1
+            # Requirement: filter when start time available; keep when unavailable.
+            keep = True
+        else:
+            keep = start_ts <= ts < end_exclusive
+        if keep:
+            filtered.append(ev)
+        else:
+            dropped += 1
+
+    if max_events is not None:
+        filtered = filtered[: int(max_events)]
+
+    print(
+        "event date filter diagnostics:",
+        {
+            "input_events": len(events),
+            "kept_events": len(filtered),
+            "dropped_by_window": dropped,
+            "missing_start_time_kept": missing_start,
+            "max_events_applied": max_events,
+        },
+    )
+    return filtered
+
+
+def build_condition_metadata(events, only_orderbook=True):
+    rows = []
+    total_markets_seen = 0
+
+    for ev in events:
+        event_title = ev.get("title") or ev.get("name")
+        event_slug = ev.get("slug") or ev.get("eventSlug")
+        event_icon = ev.get("icon")
+        event_start_ts = _event_start_ts(ev)
+        event_start_time = event_start_ts.isoformat() if pd.notna(event_start_ts) else None
+
+        markets = ev.get("markets") or []
+        if not isinstance(markets, list):
+            continue
+
+        for m in markets:
+            if not isinstance(m, dict):
+                continue
+            total_markets_seen += 1
+
+            if only_orderbook and m.get("enableOrderBook") is False:
+                continue
+
+            cid = _first_non_empty(m, "conditionId", "condition_id", "conditionID")
+            if not cid:
+                continue
+            cid = str(cid)
+
+            market_title = _first_non_empty(m, "question", "title", "name", "description")
+            market_slug = _first_non_empty(m, "slug", "marketSlug", "market_slug")
+            icon = _first_non_empty(m, "icon") or event_icon
+
+            team_a, team_b, matchup_source = parse_matchup(event_title, market_title)
+
+            row = {
+                "conditionId": cid,
+                "condition_id": cid,
+                "event_title": event_title,
+                "title": market_title or event_title,
+                "market_question": market_title,
+                "slug": market_slug or event_slug,
+                "eventSlug": event_slug,
+                "icon": icon,
+                "event_start_time": event_start_time,
+                "team_a": team_a,
+                "team_b": team_b,
+                "matchup_source": matchup_source,
+                "enableOrderBook": m.get("enableOrderBook"),
+                "outcome": m.get("outcome"),
+                "outcomeIndex": m.get("outcomeIndex"),
+            }
+            rows.append(row)
+
+    meta_df = pd.DataFrame(rows)
+    if meta_df.empty:
+        print("WARNING: no markets extracted from events.")
+        return [], pd.DataFrame(columns=["conditionId", "condition_id"])
+
+    total_markets_found = len(meta_df)
+    meta_df = meta_df.drop_duplicates(subset=["conditionId"], keep="first")
+    condition_ids = meta_df["conditionId"].astype(str).tolist()
+
+    print("markets diagnostics:")
+    print("  total markets seen:", total_markets_seen)
+    print("  total markets found:", total_markets_found)
+    print("  unique condition_ids:", len(condition_ids))
+
+    return condition_ids, meta_df
+
+
+def _extract_trades_page(payload):
+    rows = []
+    meta = {"next_cursor": None, "next_offset": None, "has_more": None}
+
+    if isinstance(payload, list):
+        rows = [x for x in payload if isinstance(x, dict)]
+        return rows, meta
+
+    if not isinstance(payload, dict):
+        return rows, meta
+
+    for key in ("trades", "data", "results", "items"):
+        value = payload.get(key)
+        if isinstance(value, list):
+            rows = [x for x in value if isinstance(x, dict)]
+            break
+
+    if not rows and any(k in payload for k in ("price", "timestamp", "createdAt", "tradeId", "id")):
+        rows = [payload]
+
+    meta["next_cursor"] = _first_non_empty(payload, "next_cursor", "nextCursor")
+    meta["next_offset"] = _first_non_empty(payload, "next_offset", "nextOffset")
+
+    has_more = _first_non_empty(payload, "has_more", "hasMore")
+    if isinstance(has_more, str):
+        has_more = has_more.strip().lower() in ("true", "1", "yes")
+    if isinstance(has_more, bool):
+        meta["has_more"] = has_more
+
+    return rows, meta
+
+
+def _page_signature(rows):
+    if not rows:
+        return "empty"
+    first = rows[0]
+    last = rows[-1]
+    return "|".join(
+        [
+            str(len(rows)),
+            str(_first_non_empty(first, "id", "tradeId", "timestamp", "createdAt")),
+            str(_first_non_empty(last, "id", "tradeId", "timestamp", "createdAt")),
+        ]
+    )
+
+
+def iter_trade_pages(condition_id, limit=500, max_pages=5000, sleep_s=0.08, retries=3):
+    """
+    Stream trade pages for one condition_id with robust pagination and filter-param fallback.
+    """
+    condition_id = str(condition_id)
+    strategies = [("market", condition_id), ("conditionId", condition_id), ("condition_id", condition_id)]
+
+    for strategy_idx, (param_name, param_value) in enumerate(strategies, start=1):
+        total_for_strategy = 0
+        cursor = None
+        offset = 0
+        seen_cursors = set()
+        seen_signatures = set()
+
+        for page in range(1, max_pages + 1):
+            params = {param_name: param_value, "limit": int(limit)}
+            if cursor is not None:
+                params["cursor"] = cursor
+            else:
+                params["offset"] = offset
+
+            try:
+                payload, resp = get_json_response(
+                    f"{DATA}/trades",
+                    params=params,
+                    sleep_s=sleep_s,
+                    retries=retries,
+                )
+            except RuntimeError as e:
+                print(f"WARNING: trades request failed for condition {condition_id}, page {page}: {e}")
+                break
+
+            rows, meta = _extract_trades_page(payload)
+            if not rows:
+                break
+
+            sig = _page_signature(rows)
+            if sig in seen_signatures:
+                print(
+                    f"WARNING: repeated trades page signature for {condition_id}; stopping. "
+                    f"strategy={param_name} page={page}"
+                )
+                break
+            seen_signatures.add(sig)
+
+            total_for_strategy += len(rows)
+            yield {
+                "condition_id": condition_id,
+                "rows": rows,
+                "strategy": param_name,
+                "page": page,
+                "request_url": resp.url,
+            }
+
+            next_cursor = meta.get("next_cursor")
+            if next_cursor:
+                next_cursor = str(next_cursor)
+                if next_cursor in seen_cursors:
+                    print(f"WARNING: repeated next_cursor for {condition_id}; stopping cursor pagination.")
+                    break
+                seen_cursors.add(next_cursor)
+                cursor = next_cursor
+                continue
+
+            next_offset = meta.get("next_offset")
+            if next_offset is not None:
+                try:
+                    next_offset_int = int(next_offset)
+                except (TypeError, ValueError):
+                    next_offset_int = None
+                if next_offset_int is not None and next_offset_int != offset:
+                    offset = next_offset_int
+                    cursor = None
+                    continue
+
+            has_more = meta.get("has_more")
+            if has_more is True or len(rows) == int(limit):
+                offset += int(limit)
+                cursor = None
+                continue
+
+            break
+
+        if total_for_strategy > 0:
+            if strategy_idx > 1:
+                print(f"INFO: used fallback trades param '{param_name}' for {condition_id}")
+            return
+
+    # no rows from any strategy
+    return
+
+
+def read_reference_schema_diagnostics():
+    raw_path = next((p for p in REFERENCE_RAW_SCHEMA_CANDIDATES if p.exists()), None)
+    pc_path = next((p for p in REFERENCE_PRICE_CHANGES_CANDIDATES if p.exists()), None)
+
+    if raw_path is None:
+        print(
+            "WARNING: reference raw file not found in samples/. "
+            "Using default raw schema assumptions from prior run."
+        )
+        raw_cols = DEFAULT_RAW_SAMPLE_COLUMNS
+        raw_dtypes = {}
+    else:
+        raw_sample = pd.read_csv(raw_path, nrows=1000)
+        raw_cols = raw_sample.columns.tolist()
+        raw_dtypes = {k: str(v) for k, v in raw_sample.dtypes.items()}
+        print("reference raw schema loaded from:", raw_path)
+        print("reference raw columns:", raw_cols)
+        print("reference raw dtypes:", raw_dtypes)
+
+    if pc_path is None:
+        print("WARNING: reference price_changes file not found in samples/.")
+    else:
+        pc_sample = pd.read_csv(pc_path, nrows=1000)
+        print("reference price_changes schema loaded from:", pc_path)
+        print("reference price_changes columns:", pc_sample.columns.tolist())
+
+    return raw_cols, raw_dtypes
+
+
+def _coerce_output_dtypes(df):
+    for col in df.columns:
+        if col in INT_LIKE_COLUMNS:
+            df[col] = pd.to_numeric(df[col], errors="coerce").astype("Int64")
+        elif col in FLOAT_LIKE_COLUMNS:
+            df[col] = pd.to_numeric(df[col], errors="coerce").astype("Float64")
+        else:
+            df[col] = df[col].astype("string")
+    return df
+
+
+def _normalize_trade_batch(rows, condition_id, meta):
+    if not rows:
+        return pd.DataFrame(columns=RAW_OUTPUT_COLUMNS)
+
+    df = pd.DataFrame(rows)
+
+    # Ensure condition ID fields.
+    if "conditionId" not in df.columns:
+        fallback_cid = None
+        for alt in ("condition_id", "conditionID", "market"):
+            if alt in df.columns:
+                fallback_cid = df[alt]
+                break
+        if fallback_cid is not None:
+            df["conditionId"] = fallback_cid
+        else:
+            df["conditionId"] = condition_id
+
+    df["conditionId"] = df["conditionId"].astype(str).replace("nan", condition_id).fillna(condition_id)
+    df["condition_id"] = df["conditionId"]
+
+    # Match reference raw schema field names.
+    if "transactionHash" not in df.columns:
+        for alt in ("txHash", "tx_hash", "hash", "transaction_hash"):
+            if alt in df.columns:
+                df["transactionHash"] = df[alt]
+                break
+
+    if "trade_id" not in df.columns:
+        for alt in ("id", "tradeId", "trade_id"):
+            if alt in df.columns:
+                df["trade_id"] = df[alt]
+                break
+
+    if "maker" not in df.columns:
+        for alt in ("makerAddress", "maker_address"):
+            if alt in df.columns:
+                df["maker"] = df[alt]
+                break
+
+    if "taker" not in df.columns:
+        for alt in ("takerAddress", "taker_address"):
+            if alt in df.columns:
+                df["taker"] = df[alt]
+                break
+
+    if "created_at" not in df.columns:
+        for alt in ("createdAt", "created_at", "time"):
+            if alt in df.columns:
+                df["created_at"] = df[alt]
+                break
+
+    if "size" not in df.columns:
+        for alt in ("amount", "quantity", "shares"):
+            if alt in df.columns:
+                df["size"] = df[alt]
+                break
+
+    if "timestamp" not in df.columns:
+        if "created_at" in df.columns:
+            ts_from_created = pd.to_datetime(df["created_at"], utc=True, errors="coerce")
+            df["timestamp"] = (ts_from_created.view("int64") // 10**9).where(ts_from_created.notna(), pd.NA)
+        else:
+            df["timestamp"] = pd.NA
+
+    # Attach condition/event metadata.
+    meta_title = meta.get("title") or meta.get("event_title")
+    df["title"] = df.get("title", pd.Series([None] * len(df))).fillna(meta_title)
+    df["slug"] = df.get("slug", pd.Series([None] * len(df))).fillna(meta.get("slug"))
+    df["eventSlug"] = df.get("eventSlug", pd.Series([None] * len(df))).fillna(meta.get("eventSlug"))
+    df["icon"] = df.get("icon", pd.Series([None] * len(df))).fillna(meta.get("icon"))
+    df["event_title"] = meta.get("event_title")
+    df["team_a"] = meta.get("team_a")
+    df["team_b"] = meta.get("team_b")
+    df["event_start_time"] = meta.get("event_start_time")
+    df["market_question"] = meta.get("market_question")
+
+    # Numeric normalization (preserve sample-like types).
+    df["price"] = pd.to_numeric(df.get("price"), errors="coerce")
+    df["size"] = pd.to_numeric(df.get("size"), errors="coerce")
+    df["timestamp"] = pd.to_numeric(df.get("timestamp"), errors="coerce").astype("Int64")
+
+    if "outcomeIndex" in df.columns:
+        df["outcomeIndex"] = pd.to_numeric(df["outcomeIndex"], errors="coerce").astype("Int64")
+    else:
+        df["outcomeIndex"] = pd.NA
+
+    ts = pd.to_datetime(df["timestamp"], unit="s", utc=True, errors="coerce")
+    df["timestamp_iso"] = ts.astype("string")
+
+    # Ensure all expected output columns exist.
+    for col in RAW_OUTPUT_COLUMNS:
+        if col not in df.columns:
+            df[col] = pd.NA
+
+    df = df[RAW_OUTPUT_COLUMNS]
+    df = _coerce_output_dtypes(df)
+    return df
+
+
+def ensure_output_paths(output_dir):
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    paths = {
+        "raw_csv": out_dir / "all_trades_raw.csv",
+        "raw_parquet": out_dir / "all_trades_raw.parquet",
+        "price_csv": out_dir / "price_changes.csv",
+        "price_parquet": out_dir / "price_changes.parquet",
+    }
+
+    for p in paths.values():
+        if p.exists():
+            p.unlink()
+
+    return paths
+
+
+reference_columns, reference_dtypes = read_reference_schema_diagnostics()
+if reference_columns:
+    RAW_OUTPUT_COLUMNS = reference_columns + [c for c in EXTRA_RAW_COLUMNS if c not in reference_columns]
+if reference_dtypes:
+    for col_name, dtype_name in reference_dtypes.items():
+        lowered = str(dtype_name).lower()
+        if "int" in lowered:
+            INT_LIKE_COLUMNS.add(col_name)
+        elif "float" in lowered:
+            FLOAT_LIKE_COLUMNS.add(col_name)
+print("raw output schema columns:", RAW_OUTPUT_COLUMNS)
+START_TS, END_TS, END_EXCLUSIVE_TS = resolve_date_window(START_DATE, END_DATE)
+print(
+    "CONFIG summary:",
+    {
+        "OUTPUT_DIR": OUTPUT_DIR,
+        "INCLUDE_PRICE_CHANGES": INCLUDE_PRICE_CHANGES,
+        "MAX_EVENTS": MAX_EVENTS,
+        "MAX_CONDITIONS": MAX_CONDITIONS,
+        "ONLY_ORDERBOOK": ONLY_ORDERBOOK,
+        "EVENTS_PAGE_LIMIT": EVENTS_PAGE_LIMIT,
+        "EVENTS_MAX_PAGES": EVENTS_MAX_PAGES,
+        "TRADES_PAGE_LIMIT": TRADES_PAGE_LIMIT,
+        "TRADES_MAX_PAGES": TRADES_MAX_PAGES,
+    },
+)
+
+Cell 2 - discovery: get all NBA condition IDs + matchup metadata
+
+NBA_TAG_ID = find_nba_tag_id(sleep_s=REQUEST_SLEEP_S)
+print("NBA_TAG_ID:", NBA_TAG_ID)
+
+all_events = fetch_all_nba_events(
+    NBA_TAG_ID,
+    limit=EVENTS_PAGE_LIMIT,
+    max_pages=EVENTS_MAX_PAGES,
+    sleep_s=REQUEST_SLEEP_S,
+)
+
+filtered_events = filter_events_by_date_window(
+    all_events,
+    start_ts=START_TS,
+    end_exclusive=END_EXCLUSIVE_TS,
+    max_events=MAX_EVENTS,
+)
+
+condition_ids, condition_meta = build_condition_metadata(filtered_events, only_orderbook=ONLY_ORDERBOOK)
+
+if MAX_CONDITIONS is not None:
+    condition_ids = condition_ids[: int(MAX_CONDITIONS)]
+    condition_meta = condition_meta[condition_meta["conditionId"].isin(set(condition_ids))].copy()
+
+condition_meta = condition_meta.drop_duplicates(subset=["conditionId"]).reset_index(drop=True)
+meta_by_condition = condition_meta.set_index("conditionId").to_dict("index") if not condition_meta.empty else {}
+
+print("selected NBA_TAG_ID:", NBA_TAG_ID)
+print("total events pulled:", len(filtered_events))
+print("total markets found:", len(condition_meta))
+print("total unique condition_ids:", len(condition_ids))
+
+sample_matchups = condition_meta[
+    condition_meta["team_a"].notna() & condition_meta["team_b"].notna()
+][["event_title", "team_a", "team_b"]].drop_duplicates().head(3)
+
+print("sample parsed matchups (up to 3):")
+if sample_matchups.empty:
+    print("  WARNING: no matchups parsed from current event titles/questions. team_a/team_b will be null where parsing fails.")
+else:
+    print(sample_matchups.to_string(index=False))
+
+condition_meta.head(10)
+
+Cell 3 - pull ALL raw trades (primary deliverable) with streaming writes
+
+paths = ensure_output_paths(OUTPUT_DIR)
+
+csv_header_written = False
+parquet_writer = None
+total_trades_rows = 0
+
+condition_count = len(condition_ids)
+print(f"Starting trades pull for {condition_count} condition_ids")
+
+for idx, cid in enumerate(condition_ids, start=1):
+    meta = meta_by_condition.get(cid, {})
+    rows_for_condition = 0
+
+    for page in iter_trade_pages(
+        cid,
+        limit=TRADES_PAGE_LIMIT,
+        max_pages=TRADES_MAX_PAGES,
+        sleep_s=REQUEST_SLEEP_S,
+        retries=REQUEST_RETRIES,
+    ):
+        batch_rows = page["rows"]
+        batch_df = _normalize_trade_batch(batch_rows, condition_id=cid, meta=meta)
+        if batch_df.empty:
+            continue
+
+        # Append CSV
+        batch_df.to_csv(
+            paths["raw_csv"],
+            mode="a",
+            header=not csv_header_written,
+            index=False,
+        )
+        csv_header_written = True
+
+        # Append Parquet
+        table = pa.Table.from_pandas(batch_df, preserve_index=False)
+        if parquet_writer is None:
+            parquet_writer = pq.ParquetWriter(paths["raw_parquet"], table.schema, compression="snappy")
+        parquet_writer.write_table(table)
+
+        rows_for_condition += len(batch_df)
+        total_trades_rows += len(batch_df)
+
+    print(
+        f"[{idx}/{condition_count}] condition={cid} rows={rows_for_condition} total_rows={total_trades_rows}"
+    )
+
+if parquet_writer is not None:
+    parquet_writer.close()
+
+if not csv_header_written:
+    print("WARNING: no trades fetched. Writing empty raw outputs with expected schema.")
+    empty_raw = pd.DataFrame(columns=RAW_OUTPUT_COLUMNS)
+    empty_raw.to_csv(paths["raw_csv"], index=False)
+    empty_table = pa.Table.from_pandas(empty_raw, preserve_index=False)
+    pq.write_table(empty_table, paths["raw_parquet"], compression="snappy")
+
+raw_df = pd.read_csv(paths["raw_csv"], low_memory=False)
+
+print("selected NBA_TAG_ID:", NBA_TAG_ID)
+print("total events pulled:", len(filtered_events))
+print("total markets found:", len(condition_meta))
+print("total unique condition_ids:", len(condition_ids))
+print("total trades rows fetched:", len(raw_df))
+
+sample_cols = [
+    c
+    for c in [
+        "timestamp",
+        "price",
+        "size",
+        "side",
+        "conditionId",
+        "outcome",
+        "event_title",
+        "team_a",
+        "team_b",
+        "transactionHash",
+    ]
+    if c in raw_df.columns
+]
+
+print("sample raw rows (3):")
+if raw_df.empty:
+    print("  <empty>")
+else:
+    print(raw_df[sample_cols].head(3).to_string(index=False))
+
+print("raw outputs written:")
+print(" -", paths["raw_csv"])
+print(" -", paths["raw_parquet"])
+
+Cell 4 - derive optional price_changes outputs from all_trades_raw
+
+if INCLUDE_PRICE_CHANGES:
+    if raw_df.empty:
+        price_changes = raw_df.copy()
+    else:
+        # Ensure grouping keys exist.
+        if "condition_id" not in raw_df.columns:
+            raw_df["condition_id"] = raw_df.get("conditionId")
+        if "outcome" not in raw_df.columns:
+            raw_df["outcome"] = pd.NA
+
+        raw_df["price"] = pd.to_numeric(raw_df.get("price"), errors="coerce")
+        raw_df["timestamp"] = pd.to_numeric(raw_df.get("timestamp"), errors="coerce")
+
+        sort_ts = pd.to_datetime(raw_df["timestamp"], unit="s", utc=True, errors="coerce")
+        if "created_at" in raw_df.columns:
+            created_ts = pd.to_datetime(raw_df["created_at"], utc=True, errors="coerce")
+            sort_ts = sort_ts.fillna(created_ts)
+
+        work = raw_df.copy()
+        work["_sort_ts"] = sort_ts
+        work["_trade_key"] = (
+            work.get("trade_id", pd.Series([None] * len(work))).astype(str).fillna("")
+        )
+
+        work = work.sort_values(["condition_id", "outcome", "_sort_ts", "_trade_key"], kind="mergesort")
+        work["_prev_price"] = work.groupby(["condition_id", "outcome"], dropna=False)["price"].shift(1)
+
+        price_changes = work.loc[
+            work["price"].ne(work["_prev_price"]),
+            [c for c in RAW_OUTPUT_COLUMNS if c in work.columns],
+        ].copy()
+
+    price_changes.to_csv(paths["price_csv"], index=False)
+    price_table = pa.Table.from_pandas(price_changes, preserve_index=False)
+    pq.write_table(price_table, paths["price_parquet"], compression="snappy")
+
+    print("price_changes rows:", len(price_changes))
+    print("price_changes outputs written:")
+    print(" -", paths["price_csv"])
+    print(" -", paths["price_parquet"])
+else:
+    print("INCLUDE_PRICE_CHANGES=False, skipped price_changes outputs.")
+
+Cell 5 - final sanity check summary
+
+final_raw = pd.read_csv(Path(OUTPUT_DIR) / "all_trades_raw.csv", low_memory=False)
+
+print("FINAL SUMMARY")
+print("NBA_TAG_ID:", NBA_TAG_ID)
+print("events:", len(filtered_events))
+print("unique markets:", len(condition_meta))
+print("unique condition_ids:", len(condition_ids))
+print("all_trades_raw rows:", len(final_raw))
+
+print("sample event titles:", final_raw.get("event_title", pd.Series(dtype=object)).dropna().astype(str).head(3).tolist())
+
+if "title" in final_raw.columns:
+    print("sample market questions:", final_raw["title"].dropna().astype(str).head(3).tolist())
+else:
+    print("sample market questions:", [])
+
+How to run
+1) Run Cell 0 once to install dependencies.
+2) Run Cell 1, review printed CONFIG and date window diagnostics.
+3) Run Cell 2 to discover NBA events/markets and verify matchup parsing samples.
+4) Run Cell 3 to fetch and write primary raw outputs:
+   - OUTPUT_DIR/all_trades_raw.csv
+   - OUTPUT_DIR/all_trades_raw.parquet
+5) Run Cell 4 to build optional derived outputs (if INCLUDE_PRICE_CHANGES=True):
+   - OUTPUT_DIR/price_changes.csv
+   - OUTPUT_DIR/price_changes.parquet
+6) Run Cell 5 for final counts and spot checks.
+
+Expected row counts
+- all_trades_raw should be much larger (often 50k+) for a broad NBA season window because it contains every trade row.
+- price_changes is always smaller because it keeps only rows where price changes within each (condition_id, outcome) time series.
