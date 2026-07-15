@@ -44,7 +44,7 @@ Other key config:
 ### macOS (venv)
 
 ```bash
-cd /Users/caleb/Projects/polymarket-nba-trade-pipeline
+cd polymarket-nba-trade-pipeline
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
